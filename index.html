@@ -30,6 +30,14 @@ button:disabled{opacity:.64}
 #alerte{margin:16px 0 0;color:#a52e22;font-size:.95rem}
 #alerte:empty{display:none}
 small{display:block;margin-top:20px;font-size:.9rem;color:#535d70}
+
+[hidden]{display:none!important}
+.keep{display:flex;align-items:center;gap:10px;min-height:44px;margin:6px 0 0;cursor:pointer;font-size:.95rem;line-height:1.35}
+#remember{flex:none;min-height:0;width:19px;height:19px;padding:0;margin:0;accent-color:#c6382b;cursor:pointer}
+#privacy{font-size:.875rem;line-height:1.45;margin:0 0 3px}
+#forget{background:transparent;color:inherit;text-decoration:underline;text-underline-offset:3px;margin:4px 0 0;min-height:44px}
+#saved p{margin:0}
+#ouvrir[aria-busy="true"] #alerte{color:inherit}
 </style>
 </head>
 <body><main>
@@ -37,43 +45,212 @@ small{display:block;margin-top:20px;font-size:.9rem;color:#535d70}
 <h1>Accès privé</h1>
 <p>Entre ton code pour ouvrir tes cours de langues sur cet appareil.</p>
 <form id="ouvrir" autocomplete="off">
+<div id="manual">
 <label for="cle">Code d’accès</label>
 <input id="cle" type="password" placeholder="Colle ton code ici" required autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="96">
+<label class="keep"><input type="checkbox" id="remember" aria-describedby="privacy" autocomplete="off">Mémoriser sur cet appareil</label>
+<p id="privacy">Tu pourras ouvrir tes cours sans code dans ce navigateur. Coche cette case uniquement sur un appareil personnel.</p>
 <button type="submit" disabled>Ouvrir Kotoba</button>
+</div>
+<div id="saved" hidden>
+<p>Ton accès à Kotoba est mémorisé dans ce navigateur.</p>
+<button type="button" id="retry">Réessayer</button>
+<button type="button" id="forget">Oublier le code sur cet appareil</button>
+</div>
 <p id="alerte" role="status" aria-live="polite"></p>
 </form>
-<small>Ta progression reste dans ce navigateur. Pour verrouiller Kotoba, recharge la page.</small>
+<small>Ta progression reste dans ce navigateur. Tu peux oublier le code dans <strong>Réglages</strong>.</small>
 <noscript>Ouvre cette adresse dans Safari et active JavaScript pour accéder aux cours.</noscript>
 </main>
 <script>
 (()=>{
- const form=document.getElementById('ouvrir'),field=document.getElementById('cle'),msg=document.getElementById('alerte'),btn=form.querySelector('button');
- if(!window.crypto?.subtle){msg.textContent='Utilise le lien HTTPS du site dans Safari.';return}
- btn.disabled=false;
- form.addEventListener('submit',async e=>{
-  e.preventDefault();if(btn.disabled)return;
+'use strict';
+const app='Kotoba', dbName='kotoba-access-v1';
+const byId=id=>document.getElementById(id);
+const form=byId('ouvrir'), field=byId('cle'), remember=byId('remember');
+const submit=form.querySelector('button[type="submit"]'), message=byId('alerte');
+const manual=byId('manual'), saved=byId('saved'), retry=byId('retry'), forget=byId('forget');
+let busy=false, savedKey=null;
+form.addEventListener('submit',async event=>{
+  event.preventDefault();
+  if(busy||submit.disabled)return;
   const code=field.value.replace(/\s+/g,'');
-  if(!/^[A-Za-z0-9_-]{22}$/.test(code)){msg.textContent='Copie les 22 caractères de ton code.';return}
-  btn.disabled=true;msg.textContent='Ouverture des cours…';
-  let buf;
+  if(!/^[A-Za-z0-9_-]{22}$/.test(code)){
+    message.textContent='Copie les 22 caractères de ton code '+app+'.';
+    return;
+  }
+  status(true,'Ouverture des cours…');
+  let key;
   try{
-   const r=await fetch('./cours.bin',{cache:'no-store',credentials:'omit'});
-   if(!r.ok)throw Error('http');
-   buf=new Uint8Array(await r.arrayBuffer());
-   if(buf.length<10000)throw Error('taille');
-  }catch{btn.disabled=false;msg.textContent='Les cours ne sont pas disponibles. Vérifie ta connexion et réessaie.';return}
+    const raw=Uint8Array.from(atob(code.replace(/-/g,'+').replace(/_/g,'/')+'=='),c=>c.charCodeAt(0));
+    try{
+      const normalized=btoa(String.fromCharCode(...raw)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/g,'');
+      if(normalized!==code)throw Error('format');
+      key=await crypto.subtle.importKey('raw',raw,'AES-GCM',false,['decrypt']);
+    }finally{raw.fill(0)}
+  }catch{invalidCode();return}
+  await openCourse(key,false);
+});
+function status(working,text){
+  busy=working;
+  manual.hidden=!!savedKey;
+  saved.hidden=!savedKey;
+  field.disabled=remember.disabled=submit.disabled=working||!!savedKey;
+  retry.disabled=forget.disabled=working||!savedKey;
+  form.setAttribute('aria-busy',String(working));
+  message.textContent=text;
+}
+function invalidCode(){
+  status(false,'Code incorrect. Vérifie que tu utilises le code de '+app+'.');
+  field.select();
+}
+// Une seule clé CryptoKey non exportable par application, jamais le code en clair.
+function access(action,key){
+  return new Promise((resolve,reject)=>{
+    const req=indexedDB.open(dbName,1);
+    let stopped=false, db, tx;
+    const finish=(ok,result)=>{
+      if(stopped)return;
+      stopped=true;
+      clearTimeout(timer);
+      db?.close();
+      if(ok)resolve(result);else reject(new Error('Stockage indisponible'));
+    };
+    const timer=setTimeout(()=>{
+      try{tx?.abort()}catch{}
+      finish(false);
+    },3500);
+    req.onupgradeneeded=()=>{
+      if(stopped){req.transaction.abort();return}
+      req.result.createObjectStore('access');
+    };
+    req.onblocked=req.onerror=()=>finish(false);
+    req.onsuccess=()=>{
+      db=req.result;
+      if(stopped){db.close();return}
+      try{
+        tx=db.transaction('access',action==='read'?'readonly':'readwrite');
+        const store=tx.objectStore('access');
+        const op=action==='read'?store.get('course'):
+          action==='save'?store.put(key,'course'):store.delete('course');
+        tx.oncomplete=()=>finish(true,op.result);
+        tx.onabort=()=>finish(false);
+      }catch{finish(false)}
+    };
+  });
+}
+function clearSavedState(text){
+  savedKey=null;
+  remember.checked=false;
+  field.value='';
+  status(false,text);
+}
+async function forgetSaved(text){
+  status(true,'Suppression de l’accès mémorisé…');
+  try{await access('forget')}
+  catch{status(false,'Impossible d’oublier le code. Vérifie les réglages de stockage du navigateur et réessaie.');return}
+  clearSavedState(text);
+}
+retry.addEventListener('click',()=>{if(!busy&&savedKey)openCourse(savedKey,true)});
+forget.addEventListener('click',()=>{
+  if(!busy)forgetSaved('Code oublié sur cet appareil. Ta progression est conservée.');
+});
+
+async function openCourse(key,automatic){
+  status(true,'Ouverture des cours…');
+  let bytes;
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),60000);
+  try{
+    const res=await fetch('./cours.bin',{cache:'no-store',credentials:'omit',mode:'same-origin',signal:controller.signal});
+    if(!res.ok)throw Error('http');
+    bytes=new Uint8Array(await res.arrayBuffer());
+    if(bytes.length<10000)throw Error('size');
+  }catch{
+    status(false,'Chargement impossible. Vérifie ta connexion et réessaie.');
+    return;
+  }finally{clearTimeout(timeout)}
+  let decoded;
+  try{
+    decoded=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.subarray(0,12)},key,bytes.subarray(12));
+  }catch{
+    if(automatic)await forgetSaved('Ce code mémorisé ne fonctionne plus. Entre ton code '+app+'.');
+    else invalidCode();
+    return;
+  }
   let source;
   try{
-   const raw=Uint8Array.from(atob(code.replace(/-/g,'+').replace(/_/g,'/')+'=='),c=>c.charCodeAt(0));
-   const encodedCode=btoa(String.fromCharCode(...raw)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/g,'');
-   if(encodedCode!==code)throw Error('format');
-   const key=await crypto.subtle.importKey('raw',raw,{name:'AES-GCM'},false,['decrypt']);
-   const decoded=await crypto.subtle.decrypt({name:'AES-GCM',iv:buf.slice(0,12)},key,buf.slice(12));
-   source=new TextDecoder('utf-8',{fatal:true}).decode(decoded);
-  }catch{btn.disabled=false;msg.textContent='Le code ne correspond pas à cette version de Kotoba.';field.select();return}
+    source=new TextDecoder('utf-8',{fatal:true}).decode(decoded);
+    if(!/^<!doctype html>/i.test(source))throw Error('page');
+  }catch{
+    status(false,'Impossible de lire les cours. Recharge la page dans un navigateur à jour.');
+    return;
+  }
   field.value='';
-  document.open();document.write(source);document.close()
- })
+  let kept=automatic, warning=false;
+  if(!automatic&&remember.checked){
+    try{await access('save',key);kept=true}
+    catch{warning=true}
+  }
+  savedKey=null;
+  document.open();
+  document.write(source);
+  document.close();
+  setupLock(kept);
+  if(warning)alert('Ce navigateur n’a pas pu mémoriser le code. Tu devras le saisir à la prochaine ouverture.');
+}
+
+// Le contenu des cours reconstruit cet écran à chaque visite.
+function setupLock(kept){
+  const host=byId('root');
+  if(!host)return;
+  let channel;
+  try{
+    channel=new BroadcastChannel(dbName);
+    channel.onmessage=event=>{if(event.data==='locked')location.reload()};
+  }catch{}
+  window.addEventListener('pageshow',event=>{if(event.persisted)location.reload()});
+  const box=document.createElement('section');
+  box.className='panel';
+  box.innerHTML='<h2>Accès sur cet appareil</h2><p class="hint"></p><button type="button" class="soft"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 15v2"/></svg><span></span></button>';
+  const info=box.querySelector('p'), lock=box.querySelector('button');
+  info.textContent=kept?'Ce navigateur ouvre '+app+' sans code. Verrouiller conserve ta progression.':'Ton code n’est pas mémorisé dans ce navigateur.';
+  lock.style.cssText='display:flex;align-items:center;justify-content:center;gap:8px;max-width:100%;min-height:44px;white-space:normal;margin-top:12px';
+  lock.querySelector('span').textContent=kept?'Verrouiller et oublier le code':'Verrouiller '+app;
+  lock.addEventListener('click',async()=>{
+    lock.disabled=true;
+    if(kept){
+      try{await access('forget')}
+      catch{
+        info.setAttribute('role','alert');
+        info.textContent='Impossible d’oublier le code. Vérifie les réglages de stockage du navigateur et réessaie.';
+        lock.disabled=false;
+        return;
+      }
+    }
+    try{channel?.postMessage('locked')}catch{}
+    location.reload();
+  });
+  const attach=()=>{
+    if(box.isConnected)return;
+    const space=host.querySelector('[data-setting="name"]')?.closest('section');
+    if(space)space.after(box);
+  };
+  new MutationObserver(attach).observe(host,{childList:true});
+  attach();
+}
+
+async function start(){
+  if(!window.crypto?.subtle){
+    message.textContent='Utilise un navigateur à jour et l’adresse HTTPS de '+app+'.';
+    return;
+  }
+  status(true,'');
+  try{savedKey=await access('read')}catch{}
+  if(savedKey)await openCourse(savedKey,true);
+  else status(false,'');
+}
+start();
 })();
 </script>
 </body></html>
